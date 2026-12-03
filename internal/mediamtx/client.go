@@ -181,6 +181,27 @@ func (client *Client) SetRecording(ctx context.Context, name string, enabled boo
 	return client.ConfigureRecording(ctx, name, RecordingSettings{Enabled: enabled})
 }
 
+func (client *Client) RecordingConfig(ctx context.Context, name string) (RecordingSettings, error) {
+	if !pathName.MatchString(name) {
+		return RecordingSettings{}, errors.New("MediaMTX path name is invalid")
+	}
+	var response struct {
+		Record                bool   `json:"record"`
+		RecordPath            string `json:"recordPath"`
+		RecordPartDuration    string `json:"recordPartDuration"`
+		RecordSegmentDuration string `json:"recordSegmentDuration"`
+	}
+	if err := client.apiJSON(ctx, http.MethodGet, "/v3/config/paths/get/"+url.PathEscape(name), nil, &response); err != nil {
+		return RecordingSettings{}, err
+	}
+	return RecordingSettings{
+		Enabled:         response.Record,
+		Path:            response.RecordPath,
+		PartDuration:    response.RecordPartDuration,
+		SegmentDuration: response.RecordSegmentDuration,
+	}, nil
+}
+
 func (client *Client) ConfigureRecording(ctx context.Context, name string, settings RecordingSettings) error {
 	if !pathName.MatchString(name) {
 		return errors.New("MediaMTX path name is invalid")
@@ -289,7 +310,9 @@ func (client *Client) apiJSON(ctx context.Context, method string, path string, i
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(encoded)
+		// Wrap the reader so net/http does not synthesize GetBody and replay a
+		// mutating PATCH/POST on a reused connection after a lost response.
+		body = struct{ io.Reader }{bytes.NewReader(encoded)}
 	}
 	endpoint := *client.apiBase
 	requestPath, query, _ := strings.Cut(path, "?")

@@ -51,6 +51,7 @@ type mediaMTXControl interface {
 	Paths(context.Context) ([]mtx.PathStatus, error)
 	WebRTCSessions(context.Context) ([]mtx.WebRTCSession, error)
 	SetRecording(context.Context, string, bool) error
+	RecordingConfig(context.Context, string) (mtx.RecordingSettings, error)
 	ConfigureRecording(context.Context, string, mtx.RecordingSettings) error
 	OpenWHEP(context.Context, string, string, string) (mtx.WHEPSession, error)
 	CloseWHEP(context.Context, *url.URL) (bool, error)
@@ -73,22 +74,24 @@ type MediaMTXServer struct {
 	control  mediaMTXControl
 	process  mediaMTXProcess
 
-	mu                sync.RWMutex
-	sources           map[string]*mediaMTXSource
-	sessions          map[string]*mediaMTXSession
-	recordings        map[string]*mediaMTXRecording
-	recordingHistory  map[string]RecordingManifest
-	closing           bool
-	operations        sync.WaitGroup
-	background        sync.WaitGroup
-	activeOperations  int
-	pendingSessions   int
-	cleanupCursor     int
-	reconcileCond     *sync.Cond
-	closeMu           sync.Mutex
-	closeComplete     bool
-	started           bool
-	operationsDrained chan struct{}
+	mu                   sync.RWMutex
+	sources              map[string]*mediaMTXSource
+	sessions             map[string]*mediaMTXSession
+	recordings           map[string]*mediaMTXRecording
+	recordingHistory     map[string]RecordingManifest
+	recordingLedger      *recordingCapacityLedger
+	recordingFenceBudget time.Duration
+	closing              bool
+	operations           sync.WaitGroup
+	background           sync.WaitGroup
+	activeOperations     int
+	pendingSessions      int
+	cleanupCursor        int
+	reconcileCond        *sync.Cond
+	closeMu              sync.Mutex
+	closeComplete        bool
+	started              bool
+	operationsDrained    chan struct{}
 
 	lifecycleContext context.Context
 	cancelLifecycle  context.CancelFunc
@@ -306,6 +309,7 @@ func newMediaMTXServer(
 		sessions:         make(map[string]*mediaMTXSession),
 		recordings:       make(map[string]*mediaMTXRecording),
 		recordingHistory: make(map[string]RecordingManifest),
+		recordingLedger:  newRecordingCapacityLedger(nil),
 		lifecycleContext: lifecycleContext, cancelLifecycle: cancelLifecycle,
 		closed: make(chan struct{}),
 	}
@@ -1072,6 +1076,7 @@ func (server *MediaMTXServer) reconcile() {
 			}
 		}
 	}
+	server.reconcileRecordings()
 }
 
 func (source *mediaMTXSource) observePath(now time.Time, status mtx.PathStatus) {
@@ -1542,9 +1547,7 @@ func (server *MediaMTXServer) Close() error {
 		}
 	}
 	cleanupCancel()
-	if err := server.stopAllMediaMTXRecordings(); err != nil {
-		failures = append(failures, err)
-	}
+	recordingFailures := server.stopAllMediaMTXRecordings()
 	for _, source := range sources {
 		source.lifecycleMu.Lock()
 		source.mu.Lock()
@@ -1583,12 +1586,15 @@ func (server *MediaMTXServer) Close() error {
 	if err := server.process.Close(); err != nil {
 		failures = append(failures, err)
 		failures = append(failures, sessionFailures...)
+		failures = append(failures, recordingFailures...)
 	} else {
-		// Confirmed child exit ends every WHEP connection even if an individual
-		// DELETE failed. A source stop failure remains independently retryable.
+		// Confirmed child exit ends every WHEP connection and fences every
+		// recording writer even if an individual API stop failed. A source stop
+		// failure remains independently retryable.
 		for _, session := range sessions {
 			_ = server.closeSession(session, false)
 		}
+		server.finalizeRecordingsAfterProcessExit()
 	}
 	if closer, ok := server.control.(io.Closer); ok && len(failures) == 0 {
 		if err := closer.Close(); err != nil {

@@ -182,11 +182,12 @@ func activeControlRequest(active bool) func(sourceControlRequest) bool {
 }
 
 type fakeMediaMTXControl struct {
-	mu          sync.Mutex
-	paths       map[string]mtx.PathStatus
-	sessions    map[string]mtx.WebRTCSession
-	recordPaths map[string]string
-	next        int
+	mu               sync.Mutex
+	paths            map[string]mtx.PathStatus
+	sessions         map[string]mtx.WebRTCSession
+	recordPaths      map[string]string
+	recordingEnabled map[string]bool
+	next             int
 }
 
 func newFakeMediaMTXControl(sourceIDs ...string) *fakeMediaMTXControl {
@@ -198,7 +199,10 @@ func newFakeMediaMTXControl(sourceIDs ...string) *fakeMediaMTXControl {
 		}
 	}
 	return &fakeMediaMTXControl{
-		paths: paths, sessions: make(map[string]mtx.WebRTCSession), recordPaths: make(map[string]string),
+		paths:            paths,
+		sessions:         make(map[string]mtx.WebRTCSession),
+		recordPaths:      make(map[string]string),
+		recordingEnabled: make(map[string]bool),
 	}
 }
 
@@ -270,20 +274,32 @@ func (control *fakeMediaMTXControl) ConfigureRecording(
 ) error {
 	control.mu.Lock()
 	defer control.mu.Unlock()
+	control.recordingEnabled[name] = settings.Enabled
 	if settings.Enabled {
 		control.recordPaths[name] = settings.Path
 	}
 	return nil
 }
 
+func (control *fakeMediaMTXControl) RecordingConfig(_ context.Context, name string) (mtx.RecordingSettings, error) {
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	return mtx.RecordingSettings{
+		Enabled: control.recordingEnabled[name],
+		Path:    control.recordPaths[name],
+	}, nil
+}
+
 func (control *fakeMediaMTXControl) SetRecording(_ context.Context, name string, enabled bool) error {
 	control.mu.Lock()
 	defer control.mu.Unlock()
+	wasEnabled := control.recordingEnabled[name]
+	control.recordingEnabled[name] = enabled
 	if enabled {
 		return nil
 	}
 	recordPath := control.recordPaths[name]
-	if recordPath == "" {
+	if !wasEnabled || recordPath == "" {
 		return nil
 	}
 	directory := filepath.Dir(recordPath)

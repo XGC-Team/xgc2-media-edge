@@ -141,7 +141,7 @@
       ],
       "readiness": {
         "kind": "describe",
-        "startGraceMs": 15000,
+        "startGraceMs": 35000,
         "timeoutMs": 30000
       },
       "stop": {

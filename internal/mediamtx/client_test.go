@@ -202,3 +202,70 @@ func TestNativeWHEPCreationLostResponseIsNotReplayed(t *testing.T) {
 		t.Fatalf("native transport replayed creation %d times", posts.Load())
 	}
 }
+
+func TestClientReadsRecordingConfigAndDoesNotReplayLostPatch(t *testing.T) {
+	var patches atomic.Int32
+	var dropNext atomic.Bool
+	recordEnabled := false
+	recordPath := ""
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodGet && request.URL.Path == "/v3/config/paths/get/front":
+			_ = json.NewEncoder(writer).Encode(map[string]any{
+				"record":                recordEnabled,
+				"recordPath":            recordPath,
+				"recordPartDuration":    "1s",
+				"recordSegmentDuration": "5m",
+			})
+		case request.Method == http.MethodPatch && request.URL.Path == "/v3/config/paths/patch/front":
+			patches.Add(1)
+			var body struct {
+				Record     bool   `json:"record"`
+				RecordPath string `json:"recordPath"`
+			}
+			_ = json.NewDecoder(request.Body).Decode(&body)
+			recordEnabled = body.Record
+			if body.RecordPath != "" {
+				recordPath = body.RecordPath
+			}
+			if dropNext.Swap(false) {
+				conn, _, err := writer.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(map[string]string{"status": "ok"})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+	cfg, err := client.RecordingConfig(t.Context(), "front")
+	if err != nil || cfg.Enabled {
+		t.Fatalf("initial RecordingConfig = %+v, err=%v", cfg, err)
+	}
+	dropNext.Store(true)
+	err = client.ConfigureRecording(t.Context(), "front", RecordingSettings{Enabled: true, Path: "/tmp/rec/segments/%path"})
+	if err == nil {
+		t.Fatal("lost PATCH response reported success")
+	}
+	if patches.Load() != 1 {
+		t.Fatalf("lost PATCH was replayed %d times", patches.Load())
+	}
+	cfg, err = client.RecordingConfig(t.Context(), "front")
+	if err != nil || !cfg.Enabled || cfg.Path != "/tmp/rec/segments/%path" {
+		t.Fatalf("RecordingConfig after applied lost-response PATCH = %+v, err=%v", cfg, err)
+	}
+	if err := client.SetRecording(t.Context(), "front", false); err != nil {
+		t.Fatalf("disable recording: %v", err)
+	}
+	cfg, err = client.RecordingConfig(t.Context(), "front")
+	if err != nil || cfg.Enabled {
+		t.Fatalf("RecordingConfig after disable = %+v, err=%v", cfg, err)
+	}
+}
